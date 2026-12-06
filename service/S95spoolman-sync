@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+PID=/run/spoolman-sync.pid
+SCRIPT=/opt/config/mod_data/spoolman-sync/sync.sh
+running() {
+    [ -s "$PID" ] || return 1
+    p=$(cat "$PID")
+    case "$p" in ''|*[!0-9]*|0|1) return 1;; esac
+    [ -r "/proc/$p/cmdline" ] || return 1
+    tr '\000' '\n' < "/proc/$p/cmdline" | grep -Fxq "$SCRIPT"
+}
+case "${1:-}" in
+    start)
+        mkdir -p /run
+        if running; then exit 0; fi
+        rm -f "$PID"
+        start-stop-daemon -S -b -m -p "$PID" -N 19 -x /bin/sh -- "$SCRIPT"
+        ;;
+    stop)
+        if running; then
+            kill "$(cat "$PID")" || exit 1
+            n=0
+            while running; do
+                [ "$n" -lt 15 ] || exit 1
+                sleep 1
+                n=$((n + 1))
+            done
+        fi
+        rm -f "$PID"
+        ;;
+    restart) "$0" stop && "$0" start ;;
+    status)
+        if running; then echo "Spoolman sync running (PID $(cat "$PID"))"
+        else echo 'Spoolman sync stopped'; exit 1; fi ;;
+    *) echo "Usage: $0 start|stop|restart|status" >&2; exit 2 ;;
+esac

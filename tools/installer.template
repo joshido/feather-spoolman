@@ -1,0 +1,125 @@
+#!/bin/sh
+# Feather Spoolman v0.4.0 - SPDX-License-Identifier: GPL-3.0-or-later
+# Run INSIDE the Forge-X chroot, only while idle.
+set -eu
+ROOT=/opt/config/mod_data
+PLUGIN="$ROOT/plugins/feather_spoolman"
+SYNC="$ROOT/spoolman-sync"
+INIT=/etc/init.d/S95spoolman-sync
+BACKUP="$ROOT/.feather-spoolman-backups"
+PY=/root/moonraker-env/bin/python3
+MODE=${1:-install}
+fail() { echo "$*" >&2; exit 1; }
+[ -d "$ROOT" ] && [ -x "$PY" ] || fail 'Forge-X chroot not detected.'
+case "$MODE" in
+    status)
+        if [ -f "$PLUGIN/plugins/feather_spoolman.py" ]; then
+            head -n 1 "$PLUGIN/plugins/feather_spoolman.py"
+        else echo 'Feather plugin not installed'; fi
+        if [ -x "$INIT" ]; then "$INIT" status || true; else echo 'Sync service not installed'; fi
+        exit 0 ;;
+    install|uninstall|rollback) ;;
+    *) fail 'Usage: installer.sh [install|status|rollback|uninstall]' ;;
+esac
+# Fail closed when state cannot be verified. No auto-reboot.
+"$PY" - <<'PYCODE'
+import json
+from urllib.request import urlopen
+url = 'http://127.0.0.1:7125/printer/objects/query?print_stats'
+with urlopen(url, timeout=5) as r:
+    state = json.load(r)['result']['status']['print_stats']['state']
+if state not in ('standby', 'complete', 'cancelled', 'error'):
+    raise SystemExit('Printer is not idle: ' + state)
+PYCODE
+# Refuse to overwrite unknown installations or another application's files.
+if [ -e "$PLUGIN" ]; then
+    grep -q '^# Feather Spoolman v0\.' "$PLUGIN/plugins/feather_spoolman.py" || fail 'Unknown plugin; back it up manually.'
+fi
+if [ -e "$SYNC" ]; then
+    [ -f "$SYNC/sync.sh" ] && [ -f "$SYNC/sync.py" ] || fail 'Unknown sync directory.'
+    grep -q 'server/spoolman/spool_id' "$SYNC/sync.sh" || fail 'Unknown sync worker.'
+    grep -q 'lane_data' "$SYNC/sync.py" || fail 'Unknown sync worker.'
+fi
+if [ -e "$INIT" ]; then
+    grep -q 'spoolman-sync/sync.sh' "$INIT" || fail 'Unknown service launcher.'
+fi
+snapshot() {
+    mkdir -p "$BACKUP"
+    SNAP=$(mktemp -d "$BACKUP/snapshot.XXXXXX")
+    if [ -e "$PLUGIN" ]; then cp -a "$PLUGIN" "$SNAP/plugin"; fi
+    if [ -e "$SYNC" ]; then cp -a "$SYNC" "$SNAP/sync"; fi
+    if [ -e "$INIT" ]; then cp -a "$INIT" "$SNAP/init"; fi
+    echo "Backup: $SNAP"
+}
+stop_old() {
+    if [ -x "$INIT" ]; then "$INIT" stop || fail 'Could not stop sync service.'; fi
+}
+remove_current() {
+    rm -rf "$PLUGIN" "$SYNC"
+    rm -f "$INIT"
+}
+restore() {
+    FROM=$1
+    remove_current
+    mkdir -p "$ROOT/plugins" /etc/init.d
+    if [ -e "$FROM/plugin" ]; then cp -a "$FROM/plugin" "$PLUGIN"; fi
+    if [ -e "$FROM/sync" ]; then cp -a "$FROM/sync" "$SYNC"; fi
+    if [ -e "$FROM/init" ]; then cp -a "$FROM/init" "$INIT"; fi
+}
+if [ "$MODE" = rollback ]; then
+    [ -f "$BACKUP/latest" ] || fail 'No recorded backup.'
+    PREV=$(cat "$BACKUP/latest")
+    case "$PREV" in "$BACKUP"/snapshot.*) ;; *) fail 'Invalid backup pointer.' ;; esac
+    [ -d "$PREV" ] || fail 'Backup missing.'
+    snapshot
+    stop_old
+    restore "$PREV"
+    printf '%s\n' "$SNAP" > "$BACKUP/latest"
+    echo 'Rollback restored; reboot the idle printer.'
+    exit 0
+fi
+if [ "$MODE" = uninstall ]; then
+    snapshot
+    stop_old
+    remove_current
+    printf '%s\n' "$SNAP" > "$BACKUP/latest"
+    echo 'Removed plugin and worker. Spoolman config/inventory retained.'
+    echo 'Existing lane_data is retained; see README for optional cleanup. Reboot.'
+    exit 0
+fi
+# Preflight the local Spoolman API before changing installed files.
+command -v curl >/dev/null || fail 'curl required.'
+command -v start-stop-daemon >/dev/null || fail 'start-stop-daemon required.'
+"$PY" - <<'PYCODE'
+import json
+from urllib.request import urlopen
+with urlopen('http://127.0.0.1:7125/server/spoolman/status', timeout=5) as r:
+    result = json.load(r)['result']
+if not result.get('spoolman_connected'):
+    raise SystemExit('Enable [spoolman] and connect its server before installing.')
+PYCODE
+STAGE=$(mktemp -d "$ROOT/.feather-spoolman-stage.XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+mkdir -p "$STAGE/plugin/plugins" "$STAGE/sync"
+@@PAYLOAD@@
+"$PY" -m py_compile "$STAGE/plugin/plugins/feather_spoolman.py" "$STAGE/sync/sync.py"
+rm -rf "$STAGE/plugin/plugins/__pycache__" "$STAGE/sync/__pycache__"
+chmod +x "$STAGE/sync/sync.sh" "$STAGE/init"
+sh -n "$STAGE/sync/sync.sh"
+sh -n "$STAGE/init"
+snapshot
+stop_old
+# Recovery on an installation failure; the printer remains idle.
+install_stage() {
+    mkdir -p "$ROOT/plugins" /etc/init.d &&
+    rm -rf "$PLUGIN" "$SYNC" &&
+    mv "$STAGE/plugin" "$PLUGIN" &&
+    mv "$STAGE/sync" "$SYNC" &&
+    cp "$STAGE/init" "$INIT" && chmod +x "$INIT"
+}
+if ! install_stage; then
+    restore "$SNAP"
+    fail 'Installation failed; previous files restored. Reboot before use.'
+fi
+printf '%s\n' "$SNAP" > "$BACKUP/latest"
+echo 'Feather Spoolman v0.4.0 installed. Reboot the idle printer to activate.'
